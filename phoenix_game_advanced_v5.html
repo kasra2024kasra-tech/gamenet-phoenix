@@ -112,4 +112,230 @@ document.getElementById('settings').addEventListener('submit',e=>{e.preventDefau
 document.getElementById('reserve').addEventListener('submit',e=>{e.preventDefault();const name=val('name').trim(),phone=val('phone').trim(),date=val('date'),start=Number(val('time')),duration=Number(val('duration')),players=Number(val('players'));if(!name||!date){return}if(phone&&!/^[+0-9۰-۹٠-٩\s()-]{7,20}$/.test(phone)){alert('شماره تماس را بررسی کن.');return}const s=settings(),total=(players===4?s.group:s.hour)*duration,end=start+duration;if(end>24){alert('مدت رزرو از ساعت انتخابی بیشتر است.');return}const chosen=new Date(date+'T00:00:00'),today=new Date();today.setHours(0,0,0,0);if(Number.isNaN(chosen.getTime())||chosen<today){alert('لطفاً تاریخ امروز یا روزهای آینده را انتخاب کن.');return}if(chosen.getTime()===today.getTime()&&start<=new Date().getHours()){alert('ساعت انتخابی گذشته است؛ لطفاً زمان دیگری انتخاب کن.');return}const conflict=slotConflict(date,start,duration);if(conflict){alert('این بازه زمانی در درخواست‌های همین مرورگر قبلاً رزرو شده است. زمان دیگری انتخاب کن.');return}const time=`${String(start).padStart(2,'0')}:00 تا ${String(end).padStart(2,'0')}:00`,code='PHX-'+Date.now().toString().slice(-7);const item={code,name,phone,date,time,duration,players,game:val('game'),note:val('customer-note').trim(),total,status:'در انتظار',createdAt:new Date().toISOString()};const all=bookings();all.push(item);persist(all);document.getElementById('result').textContent='درخواست در این دستگاه ثبت شد؛ این ثبت به معنی تأیید قطعی سانس نیست.';document.getElementById('customer-note').value='';document.getElementById('receipt-code').textContent=code;document.getElementById('receipt-details').textContent=`نام: ${name} | تماس: ${phone||'ثبت نشده'} | تاریخ: ${date} | ساعت: ${time} | مدت: ${duration} ساعت | دسته: ${players} | بازی: ${item.game} | مبلغ: ${money(total)} تومان`;document.getElementById('receipt').style.display='block';updateAvailability();});
 document.getElementById('print-receipt').onclick=()=>{const w=window.open('','_blank','width=600,height=700');if(!w){alert('اجازه باز شدن پنجره جدید را در مرورگر فعال کن.');return}w.document.write(`<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><title>فیش فونیکس</title><style>body{font-family:Tahoma;padding:30px;color:#111}main{border:2px dashed #555;border-radius:14px;padding:24px;max-width:480px;margin:auto}</style><main><h2>PHOENIX GAME 🎮</h2><h3>فیش درخواست رزرو</h3><p>کد: ${esc(document.getElementById('receipt-code').textContent)}</p><p>${esc(document.getElementById('receipt-details').textContent)}</p><small>درخواست تا تأیید مدیریت قطعی نیست.</small></main><script>window.onload=()=>window.print()<\/script></html>`);w.document.close()};
 </script>
+<script>
+/* PHOENIX - Appwrite connection */
+(() => {
+  const ENDPOINT = 'https://fra.cloud.appwrite.io/v1';
+  const PROJECT = '6b3402950014a67ef1d9';
+  const DATABASE = 'phoenix-bookings';
+  const TABLE = 'bookings';
+  const MANAGER_ID = '6b341310001c62e52689';
+
+  const API = `${ENDPOINT}/tablesdb/${DATABASE}/tables/${TABLE}/rows`;
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Appwrite-Project': PROJECT
+  };
+
+  let remoteRows = [];
+
+  async function request(url, options = {}) {
+    const response = await fetch(url, {
+      ...options,
+      headers: { ...headers, ...(options.headers || {}) },
+      credentials: 'include'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.message || 'خطا در ارتباط با سرور');
+    return data;
+  }
+
+  function normalize(row) {
+    const d = row.data || {};
+    return {
+      rowId: row.$id,
+      code: row.$id,
+      name: d.customer_name || '',
+      phone: d.customer_phone || '',
+      date: d.booking_date || '',
+      time: d.start_time || '',
+      duration: Number(d.duration || 1),
+      players: Number(d.controller_count || 1),
+      game: d.game || 'ثبت نشده',
+      note: d.notes || '',
+      total: Number(d.total_price || 0),
+      status: d.status || 'در انتظار',
+      createdAt: row.$createdAt || ''
+    };
+  }
+
+  async function loadRows() {
+    const result = await request(`${API}?limit=100`);
+    remoteRows = (result.rows || []).map(normalize);
+    bookings = () => remoteRows;
+    persist = () => {};
+    renderBookings();
+  }
+
+  // افزودن گزینه دو دسته
+  const playersSelect = document.getElementById('players');
+  if (playersSelect && ![...playersSelect.options].some(o => o.value === '2')) {
+    playersSelect.add(new Option('دو دسته', '2'), playersSelect.options[1] || null);
+  }
+
+  // ورود مدیر با ایمیل و رمز Appwrite
+  const loginForm = document.getElementById('login-form');
+  const passwordInput = document.getElementById('admin-password');
+  const emailInput = document.createElement('input');
+  emailInput.type = 'email';
+  emailInput.id = 'manager-email';
+  emailInput.placeholder = 'ایمیل حساب مدیر';
+  emailInput.autocomplete = 'username';
+  emailInput.required = true;
+  emailInput.style.marginBottom = '12px';
+  passwordInput.parentElement.insertBefore(emailInput, passwordInput);
+
+  loginForm.addEventListener('submit', async e => {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+
+    const result = document.getElementById('login-result');
+    result.textContent = 'در حال ورود...';
+
+    try {
+      await request(`${ENDPOINT}/account/sessions/email`, {
+        method: 'POST',
+        body: JSON.stringify({
+          email: emailInput.value.trim(),
+          password: passwordInput.value
+        })
+      });
+
+      await loadRows();
+      document.getElementById('admin-login').style.display = 'none';
+      document.getElementById('admin-panel').style.display = 'block';
+      result.textContent = '';
+    } catch (error) {
+      result.textContent = 'ورود ناموفق بود: ' + error.message;
+    }
+  }, true);
+
+  // ثبت آنلاین درخواست مشتری
+  document.getElementById('reserve').addEventListener('submit', async e => {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+
+    const name = val('name').trim();
+    const phone = val('phone').trim();
+    const date = val('date');
+    const start = Number(val('time'));
+    const duration = Number(val('duration'));
+    const players = Number(val('players'));
+    const game = val('game');
+    const note = val('customer-note').trim();
+
+    if (!name || !date) return;
+
+    const total = (players === 4 ? settings().group : settings().hour) * duration;
+    const end = start + duration;
+    if (end > 24) {
+      alert('مدت رزرو از ساعت انتخابی بیشتر است.');
+      return;
+    }
+
+    const code = 'PHX-' + Date.now();
+    const time = `${String(start).padStart(2,'0')}:00 تا ${String(end).padStart(2,'0')}:00`;
+
+    document.getElementById('result').textContent = 'در حال ارسال درخواست...';
+
+    try {
+      await request(API, {
+        method: 'POST',
+        body: JSON.stringify({
+          rowId: code,
+          data: {
+            customer_name: name,
+            customer_phone: phone,
+            booking_date: date,
+            start_time: time,
+            duration,
+            controller_count: players,
+            status: 'در انتظار',
+            notes: note,
+            total_price: total,
+            customer_id: ''
+          },
+          permissions: [
+            `read("user:${MANAGER_ID}")`,
+            `update("user:${MANAGER_ID}")`,
+            `delete("user:${MANAGER_ID}")`
+          ]
+        })
+      });
+
+      document.getElementById('result').textContent =
+        'درخواستت با موفقیت آنلاین ثبت شد. کد پیگیری: ' + code;
+      document.getElementById('receipt-code').textContent = code;
+      document.getElementById('receipt-details').textContent =
+        `نام: ${name} | تماس: ${phone || 'ثبت نشده'} | تاریخ: ${date} | ساعت: ${time} | مدت: ${duration} ساعت | دسته: ${players} | بازی: ${game} | مبلغ: ${money(total)} تومان`;
+      document.getElementById('receipt').style.display = 'block';
+      document.getElementById('customer-note').value = '';
+    } catch (error) {
+      document.getElementById('result').textContent =
+        'ثبت درخواست ناموفق بود: ' + error.message;
+    }
+  }, true);
+
+  // تغییر وضعیت درخواست در پنل مدیر
+  window.setStatus = async (index, status) => {
+    const row = remoteRows[index];
+    if (!row) return;
+    try {
+      await request(`${API}/${encodeURIComponent(row.rowId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ data: { status } })
+      });
+      await loadRows();
+    } catch (error) {
+      alert('تغییر وضعیت انجام نشد: ' + error.message);
+    }
+  };
+
+  // حذف درخواست از پنل مدیر
+  window.deleteBooking = async index => {
+    const row = remoteRows[index];
+    if (!row || !confirm('این درخواست حذف شود؟')) return;
+    try {
+      await request(`${API}/${encodeURIComponent(row.rowId)}`, {
+        method: 'DELETE'
+      });
+      await loadRows();
+    } catch (error) {
+      alert('حذف انجام نشد: ' + error.message);
+    }
+  };
+
+  document.getElementById('refresh-bookings').onclick = async () => {
+    try {
+      await loadRows();
+    } catch (error) {
+      alert('دریافت رزروها ناموفق بود: ' + error.message);
+    }
+  };
+
+  document.getElementById('logout').onclick = async () => {
+    try {
+      await request(`${ENDPOINT}/account/sessions/current`, {
+        method: 'DELETE'
+      });
+    } catch (_) {}
+    document.getElementById('admin-panel').style.display = 'none';
+    document.getElementById('admin-login').style.display = 'block';
+    passwordInput.value = '';
+  };
+
+  // قیمت دو دسته مانند یک دسته محاسبه می‌شود
+  price = () => {
+    const s = settings();
+    const rate = val('players') === '4' ? s.group : s.hour;
+    const d = Number(val('duration') || 1);
+    document.getElementById('total-price').textContent =
+      money(rate * d) + ' تومان';
+  };
+
+  document.querySelector('#booking .note').textContent =
+    'درخواست رزرو به‌صورت آنلاین برای مدیریت گیم‌نت ارسال می‌شود.';
+})();
+</script>
+
 </body></html>
